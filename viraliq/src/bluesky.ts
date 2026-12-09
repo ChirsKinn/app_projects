@@ -171,6 +171,16 @@ function pause(ms: number, signal?: AbortSignal) {
   });
 }
 
+class SearchAccessError extends Error {
+  constructor(readonly status: number) {
+    super(
+      status === 403
+        ? "Bluesky declined the public search request (HTTP 403)."
+        : "Bluesky requires authentication for this search request (HTTP 401).",
+    );
+  }
+}
+
 async function page(
   url: string,
   { signal, fetcher = fetch }: CollectionOptions,
@@ -217,9 +227,7 @@ async function page(
         failure = "Bluesky rate-limited this search. Try again later.";
         if (delay > 3000) throw Error(failure);
       } else if ([401, 403].includes(response.status)) {
-        throw Error(
-          `Public Bluesky search is unavailable or requires authentication (HTTP ${response.status}).`,
-        );
+        throw new SearchAccessError(response.status);
       } else if (response.status >= 500) {
         failure = `Bluesky search is temporarily unavailable (HTTP ${response.status}).`;
       } else {
@@ -262,7 +270,8 @@ export async function collectBluesky(
       ? ["latest", "top"]
       : [method === "Recent" ? "latest" : "top"];
   const until = new Date(now).toISOString();
-  const since = new Date(now - c.hours * 3600000).toISOString();
+  const start = now - c.hours * 3600000;
+  const since = new Date(start).toISOString();
   let endpointForSearch = endpoint;
   const candidates = new Map<string, Post>();
   const progress: CollectionProgress = {
@@ -278,13 +287,16 @@ export async function collectBluesky(
       index === 0 && sorts.length === 2 ? Math.ceil(limit / 2) : remaining;
     const seen = new Set<string>();
     let cursor: string | undefined;
+    let windows: { since: string; until: string }[] | undefined;
     for (let i = 0; budget > 0 && i < Math.ceil(limit / 100) + 2; i++) {
+      const window = windows?.shift();
+      if (windows && !window) break;
       const size = Math.min(100, budget);
       const params = {
         q: query,
         sort,
-        since,
-        until,
+        since: window?.since ?? since,
+        until: window?.until ?? until,
         limit: String(size),
         ...(cursor ? { cursor } : {}),
       };
@@ -299,8 +311,7 @@ export async function collectBluesky(
           if (
             endpointForSearch !== endpoint ||
             cursor ||
-            !(error instanceof Error) ||
-            !/HTTP (401|403)\)/.test(error.message)
+            !(error instanceof SearchAccessError)
           )
             throw error;
           endpointForSearch = endpoint.replace(
@@ -311,6 +322,28 @@ export async function collectBluesky(
         }
       } catch (error) {
         checkCancelled(options.signal);
+        if (
+          cursor &&
+          error instanceof SearchAccessError &&
+          error.status === 403
+        ) {
+          // First-page searches can work even when the AppView refuses continuation.
+          // Sample non-overlapping windows while keeping the original sort and date range.
+          const count = Math.max(2, Math.ceil(budget / 100));
+          windows = Array.from({ length: count }, (_, index) => ({
+            since: new Date(
+              now - Math.floor(((index + 1) * (now - start)) / count),
+            ).toISOString(),
+            until: new Date(
+              now - Math.floor((index * (now - start)) / count),
+            ).toISOString(),
+          }));
+          cursor = undefined;
+          options.onWarning?.(
+            "Bluesky blocked pagination (HTTP 403). Additional results use separate searches within the selected timeframe, so coverage may be incomplete.",
+          );
+          continue;
+        }
         if (!candidates.size || !options.onWarning) throw error;
         const reason =
           error instanceof Error ? error.message : "Search request failed.";
@@ -338,6 +371,7 @@ export async function collectBluesky(
       progress.candidates = candidates.size;
       options.progress?.({ ...progress });
       checkCancelled(options.signal);
+      if (window) continue;
       cursor = string(result.cursor);
       if (!cursor || !array(result.posts).length) break;
       if (cursor.length > 4096 || seen.has(cursor)) {

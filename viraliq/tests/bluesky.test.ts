@@ -179,7 +179,7 @@ test("empty, malformed, rate-limited, unavailable and failed public searches are
         return new Response(null, { status: 403 });
       },
     }),
-    /unavailable or requires authentication/,
+    /declined the public search request/,
   );
   assert.deepEqual(hosts, ["public.api.bsky.app", "api.bsky.app"]);
   calls = 0;
@@ -233,22 +233,39 @@ test("profile enrichment deduplicates DIDs and preserves zero followers", async 
   );
 });
 
-test("partial live coverage is stored when a later cursor request fails", async () => {
+test("blocked cursor falls back to bounded date windows with the original sort", async () => {
+  const queries: URLSearchParams[] = [];
   const live = await research(config, "Live", {
+    candidateLimit: 300,
     fetcher: async (input) => {
-      if (new URL(String(input)).searchParams.has("cursor"))
-        return new Response(null, { status: 403 });
+      const query = new URL(String(input)).searchParams;
+      queries.push(query);
+      if (query.has("cursor")) return new Response(null, { status: 403 });
+      const date = new Date(
+        Date.parse(query.get("until")!) - 1000,
+      ).toISOString();
       return json({
         cursor: "next",
         posts: [
-          raw(1, 0, undefined, new Date(Date.now() - 1000).toISOString()),
+          raw(1, 0, undefined, date),
+          raw(queries.length, 1, undefined, date),
         ],
       });
     },
   });
   assert.equal(live.source, "Bluesky");
-  assert.equal(live.analytics.count, 1);
-  assert.match(live.collectionWarnings?.[0] ?? "", /ended early.*403/);
+  assert.equal(live.analytics.count, 3);
+  assert.equal(queries.length, 4);
+  assert.ok(
+    queries.every(
+      (query) => query.get("sort") === "top" && query.get("q") === config.query,
+    ),
+  );
+  assert.equal(queries[2].get("until"), queries[0].get("until"));
+  assert.equal(queries[3].get("until"), queries[2].get("since"));
+  assert.equal(queries[3].get("since"), queries[0].get("since"));
+  assert.ok(queries.slice(2).every((query) => !query.has("cursor")));
+  assert.match(live.collectionWarnings?.[0] ?? "", /blocked pagination.*403/);
 });
 
 test("live summaries feed local templates and legacy X engagement is not directly compared", async () => {
